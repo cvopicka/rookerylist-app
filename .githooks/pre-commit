@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# rookerylist-app pre-commit safety net.
+#  1. gitleaks scan of staged changes (binary if installed, else Docker).
+#  2. Private denylist: literal strings (your email, hostnames, ...) listed one
+#     per line in .git/rookery-denylist. That file lives inside .git/ so it is
+#     never committed. Lines starting with # are ignored.
+# Enable once per clone:  git config core.hooksPath .githooks
+set -euo pipefail
+
+# Pinned by digest (tag v8.21.2): a tag can be re-pointed, a digest cannot.
+GITLEAKS_IMAGE="zricethezav/gitleaks@sha256:0e99e8821643ea5b235718642b93bb32486af9c8162c8b8731f7cbdc951a7f46"
+root="$(git rev-parse --show-toplevel)"
+fail=0
+
+echo "pre-commit: scanning staged changes for secrets..."
+if command -v gitleaks >/dev/null 2>&1; then
+    gitleaks git --pre-commit --staged --redact --no-banner "$root" || fail=1
+elif command -v docker >/dev/null 2>&1; then
+    docker run --rm -v "$root:/repo" -w /repo "$GITLEAKS_IMAGE" \
+        git --pre-commit --staged --redact --no-banner /repo || fail=1
+else
+    echo "pre-commit: WARNING gitleaks not available (install it or Docker)." >&2
+fi
+
+denylist="$root/.git/rookery-denylist"
+if [[ -f "$denylist" ]]; then
+    added="$(git diff --cached -U0 --no-color | grep -E '^\+' | grep -vE '^\+\+\+ ' || true)"
+    files="$(git diff --cached --name-only)"
+    while IFS= read -r term || [[ -n "$term" ]]; do
+        [[ -z "$term" || "$term" == \#* ]] && continue
+        if printf '%s\n%s\n' "$added" "$files" | grep -qiF -- "$term"; then
+            echo "pre-commit: BLOCKED - staged changes contain a denylisted term (see .git/rookery-denylist)." >&2
+            fail=1
+        fi
+    done < "$denylist"
+fi
+
+if [[ $fail -ne 0 ]]; then
+    echo "pre-commit: commit aborted. Fix the findings above." >&2
+    exit 1
+fi
+echo "pre-commit: clean."
